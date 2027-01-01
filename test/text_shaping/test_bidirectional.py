@@ -559,3 +559,109 @@ def test_bidi_protects_longer_alias_before_overlapping_alias():
     )
 
     assert page_number_alias in paragraph.get_reordered_string()
+
+
+def _shaped_justified_pdf():
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.add_font("DejaVuSans", fname=FONTS_DIR / "DejaVuSans.ttf")
+    pdf.set_font("DejaVuSans", size=18)
+    pdf.set_text_shaping(True)
+    return pdf
+
+
+def _glyph_x_positions(contents: bytes, line_index: int) -> list[float]:
+    """X positions of glyphs on a wrapped line, from the public page stream."""
+    text_objects = [block for block in contents.split(b" ET") if b"Tj" in block]
+    positions = []
+    for td_x, tm_x in re.findall(
+        rb"(?:([\d.]+) [\d.]+ Td|1 0 0 1 ([\d.]+) [\d.]+ Tm)",
+        text_objects[line_index],
+    ):
+        positions.append(float(td_x or tm_x))
+    return positions
+
+
+def test_bidi_justified_trailing_spaces_keep_numbers_on_the_left(tmp_path):
+    # issue #2527: a wrap that consumes the second of two spaces left a trailing
+    # space on the line; L2 reordering then moved it before the number, and
+    # justification stretched it so "12" jumped to the right of the line.
+    one_space = "Room חדר 12 קומהארוכה 3 is ready"
+    two_spaces = "Room חדר 12  קומהארוכה 3 is ready"
+
+    def render(text):
+        pdf = _shaped_justified_pdf()
+        pdf.multi_cell(
+            w=40, text=text, align="J", border=1, new_x="LMARGIN", new_y="NEXT"
+        )
+        return pdf
+
+    def wrapped_lines(text):
+        pdf = _shaped_justified_pdf()
+        return pdf.multi_cell(
+            w=40,
+            text=text,
+            align="J",
+            dry_run=True,
+            output=MethodReturnValue.LINES,
+        )
+
+    pdf_one = render(one_space)
+    pdf_two = render(two_spaces)
+    assert wrapped_lines(one_space)[1] == "12"
+    assert wrapped_lines(two_spaces)[1] == "12 "
+
+    one_xs = _glyph_x_positions(pdf_one.pages[1].contents, 1)
+    two_xs = _glyph_x_positions(pdf_two.pages[1].contents, 1)
+    # "12" is the whole second line with one space; with two spaces it is
+    # followed by the leftover space. The digits must start at the same x.
+    assert one_xs[:2] == pytest.approx(two_xs[:2])
+    assert one_xs[0] == pytest.approx(31.18, abs=0.05)
+    assert two_xs[0] == pytest.approx(31.18, abs=0.05)
+
+    pdf_rtl = render("שלום 12  עולם")
+    assert wrapped_lines("שלום 12  עולם")[0] == "שלום 12 "
+    rtl_xs = _glyph_x_positions(pdf_rtl.pages[1].contents, 0)
+    # Trailing space stays at the visual end of the RTL line (the left side).
+    # The number is not sent to the right edge of the cell.
+    assert rtl_xs[0] == pytest.approx(31.18, abs=0.05)
+    assert rtl_xs[1] < 80
+    assert rtl_xs[2] < 80
+
+    last_text = "Room חדר 12  "
+    pdf_last = render(last_text)
+    assert wrapped_lines(last_text)[-1] == "12  "
+    last_xs = _glyph_x_positions(pdf_last.pages[1].contents, 1)
+    # The last line of the paragraph is not justified; "12" still starts left.
+    assert last_xs[:2] == pytest.approx(one_xs[:2])
+
+    pdf = _shaped_justified_pdf()
+    pdf.multi_cell(
+        w=40, text=one_space, align="J", border=1, new_x="LMARGIN", new_y="NEXT"
+    )
+    pdf.ln(8)
+    pdf.multi_cell(
+        w=40, text=two_spaces, align="J", border=1, new_x="LMARGIN", new_y="NEXT"
+    )
+    pdf.ln(8)
+    # RTL paragraph: trailing whitespace on a wrapped line stays at the
+    # visual end of the line (the left side), not with the number.
+    pdf.multi_cell(
+        w=40, text="שלום 12  עולם", align="J", border=1, new_x="LMARGIN", new_y="NEXT"
+    )
+    pdf.ln(8)
+    # Last line of an LTR paragraph: trailing spaces must not move "ready".
+    pdf.multi_cell(
+        w=40,
+        text="Room חדר 12  קומהארוכה 3 is ready  ",
+        align="J",
+        border=1,
+        new_x="LMARGIN",
+        new_y="NEXT",
+    )
+    pdf.ln(8)
+    # Last line that is only the number and leftover spaces.
+    pdf.multi_cell(
+        w=40, text="Room חדר 12  ", align="J", border=1, new_x="LMARGIN", new_y="NEXT"
+    )
+    assert_pdf_equal(pdf, HERE / "bidi_justified_trailing_space.pdf", tmp_path)

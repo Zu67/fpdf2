@@ -23,12 +23,12 @@ from typing import (
     Sequence,
     cast,
 )
-from unicodedata import category
+from unicodedata import bidirectional, category
 from uuid import uuid4
 
 from fpdf.drawing_primitives import DeviceCMYK, DeviceGray, DeviceRGB
 
-from .bidi import reorder_by_level
+from .bidi import X9_REMOVED_CLASSES, reorder_by_level
 from .enums import Align, CharVPos, TextMode, WrapMode
 from .errors import FPDFException
 from .fonts import CoreFont, TTFFont
@@ -671,6 +671,77 @@ class PageNumberSubstitutionFragment(TotalPagesSubstitutionFragment):
         return str(self.target_page.index())
 
 
+# UAX #9 rule L1: trailing whitespace, isolates, and X9-removed characters on
+# a line, and segment/paragraph separators, take the paragraph embedding level.
+_L1_TRAILING_CLASSES = (*X9_REMOVED_CLASSES, "WS", "FSI", "LRI", "RLI", "PDI", "S", "B")
+
+
+def _is_l1_trailing_character(character: str) -> bool:
+    # Fragments store page-number placeholders as a single multi-character item.
+    return len(character) == 1 and bidirectional(character) in _L1_TRAILING_CLASSES
+
+
+def _paragraph_embedding_level(fragments: Sequence[Fragment]) -> int:
+    for fragment in fragments:
+        params = fragment.text_shaping_parameters
+        if params and params.get("paragraph_embedding_level") is not None:
+            return int(params["paragraph_embedding_level"])
+    return 0
+
+
+def _fragment_with_level(
+    fragment: Fragment, characters: list[str], level: int
+) -> Fragment:
+    new_fragment = fragment.clone(characters=list(characters), link=fragment.link)
+    if fragment.fragment_level == level:
+        return new_fragment
+    graphics_state = fragment.graphics_state.copy()
+    if graphics_state.text_shaping is None:
+        graphics_state.text_shaping = {"fragment_level": level}
+    else:
+        graphics_state.text_shaping["fragment_level"] = level
+    new_fragment.graphics_state = graphics_state
+    return new_fragment
+
+
+def _apply_l1_trailing_whitespace(fragments: Sequence[Fragment]) -> list[Fragment]:
+    """
+    Reset trailing whitespace on this line to the paragraph embedding level
+    (Unicode Bidirectional Algorithm rule L1) before L2 reordering.
+    """
+    if not fragments or not any(fragment.fragment_level for fragment in fragments):
+        return list(fragments)
+    paragraph_level = _paragraph_embedding_level(fragments)
+    result = list(fragments)
+    index = len(result) - 1
+    while index >= 0:
+        fragment = result[index]
+        characters = fragment.characters
+        trailing = 0
+        for character in reversed(characters):
+            if _is_l1_trailing_character(character):
+                trailing += 1
+            else:
+                break
+        if trailing == 0:
+            break
+        if trailing == len(characters):
+            if fragment.fragment_level != paragraph_level:
+                result[index] = _fragment_with_level(
+                    fragment, characters, paragraph_level
+                )
+            index -= 1
+            continue
+        if fragment.fragment_level == paragraph_level:
+            break
+        result[index : index + 1] = [
+            fragment.clone(characters=characters[:-trailing], link=fragment.link),
+            _fragment_with_level(fragment, characters[-trailing:], paragraph_level),
+        ]
+        break
+    return result
+
+
 class TextLine(NamedTuple):
     fragments: Sequence[Fragment]
     text_width: float
@@ -686,7 +757,10 @@ class TextLine(NamedTuple):
 
     def get_ordered_fragments(self) -> list[Fragment]:
         "Return the fragments in the order they are drawn, from left to right"
-        return reorder_by_level(self.fragments, lambda frag: frag.fragment_level)
+        # Rule L1 must run on each wrapped line, before L2 reordering: bidi
+        # analysis of the paragraph does not know where automatic breaks fall.
+        fragments = _apply_l1_trailing_whitespace(self.fragments)
+        return reorder_by_level(fragments, lambda frag: frag.fragment_level)
 
 
 class SpaceHint(NamedTuple):

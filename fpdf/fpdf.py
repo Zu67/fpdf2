@@ -4882,6 +4882,11 @@ class FPDF(GraphicsStateMixin, TextRegionMixin):
             if self.text_shaping["direction"]
             else auto_detect_base_direction(drawn_text)
         )
+        # Per-line L1 (in TextLine.get_ordered_fragments) needs the paragraph
+        # embedding level: wrapping can leave whitespace at the end of a line.
+        self.text_shaping["paragraph_embedding_level"] = (
+            1 if paragraph_direction == TextDirection.RTL else 0
+        )
         page_number_aliases = tuple(
             match.group()
             for match in _PAGE_NUMBER_PLACEHOLDER_PATTERN.finditer(text)
