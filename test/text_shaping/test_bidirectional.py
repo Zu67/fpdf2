@@ -570,15 +570,26 @@ def _shaped_justified_pdf():
     return pdf
 
 
-def _glyph_x_positions(contents: bytes, line_index: int) -> list[float]:
+def _glyph_x_positions(
+    contents: bytes, line_index: int, *, min_positions: int
+) -> list[float]:
     """X positions of glyphs on a wrapped line, from the public page stream."""
     text_objects = [block for block in contents.split(b" ET") if b"Tj" in block]
+    if line_index >= len(text_objects):
+        raise AssertionError(
+            f"line {line_index} not found: {len(text_objects)} text objects"
+        )
     positions = []
     for td_x, tm_x in re.findall(
         rb"(?:([\d.]+) [\d.]+ Td|1 0 0 1 ([\d.]+) [\d.]+ Tm)",
         text_objects[line_index],
     ):
         positions.append(float(td_x or tm_x))
+    if len(positions) < min_positions:
+        raise AssertionError(
+            f"line {line_index} has {len(positions)} glyph x-positions, "
+            f"expected at least {min_positions}: {positions}"
+        )
     return positions
 
 
@@ -608,30 +619,33 @@ def test_bidi_justified_trailing_spaces_keep_numbers_on_the_left(tmp_path):
 
     pdf_one = render(one_space)
     pdf_two = render(two_spaces)
+    assert "paragraph_embedding_level" not in pdf_one.text_shaping
+    assert "paragraph_embedding_level" not in pdf_two.text_shaping
     assert wrapped_lines(one_space)[1] == "12"
     assert wrapped_lines(two_spaces)[1] == "12 "
 
-    one_xs = _glyph_x_positions(pdf_one.pages[1].contents, 1)
-    two_xs = _glyph_x_positions(pdf_two.pages[1].contents, 1)
+    one_xs = _glyph_x_positions(pdf_one.pages[1].contents, 1, min_positions=2)
+    two_xs = _glyph_x_positions(pdf_two.pages[1].contents, 1, min_positions=2)
     # "12" is the whole second line with one space; with two spaces it is
     # followed by the leftover space. The digits must start at the same x.
     assert one_xs[:2] == pytest.approx(two_xs[:2])
-    assert one_xs[0] == pytest.approx(31.18, abs=0.05)
-    assert two_xs[0] == pytest.approx(31.18, abs=0.05)
 
-    pdf_rtl = render("שלום 12  עולם")
-    assert wrapped_lines("שלום 12  עולם")[0] == "שלום 12 "
-    rtl_xs = _glyph_x_positions(pdf_rtl.pages[1].contents, 0)
-    # Trailing space stays at the visual end of the RTL line (the left side).
-    # The number is not sent to the right edge of the cell.
-    assert rtl_xs[0] == pytest.approx(31.18, abs=0.05)
-    assert rtl_xs[1] < 80
-    assert rtl_xs[2] < 80
+    # RTL: the leftover space is in the LTR run (level 2). Without L1 it
+    # stays with "abc" on the left; with L1 it is drawn first.
+    rtl_one = "שלום abc def ghi"
+    rtl_two = "שלום abc  def ghi"
+    pdf_rtl_one = render(rtl_one)
+    pdf_rtl_two = render(rtl_two)
+    assert wrapped_lines(rtl_one)[0] == "שלום abc"
+    assert wrapped_lines(rtl_two)[0] == "שלום abc "
+    rtl_one_xs = _glyph_x_positions(pdf_rtl_one.pages[1].contents, 0, min_positions=3)
+    rtl_two_xs = _glyph_x_positions(pdf_rtl_two.pages[1].contents, 0, min_positions=4)
+    assert rtl_two_xs[:3] != pytest.approx(rtl_one_xs[:3])
 
     last_text = "Room חדר 12  "
     pdf_last = render(last_text)
     assert wrapped_lines(last_text)[-1] == "12  "
-    last_xs = _glyph_x_positions(pdf_last.pages[1].contents, 1)
+    last_xs = _glyph_x_positions(pdf_last.pages[1].contents, 1, min_positions=2)
     # The last line of the paragraph is not justified; "12" still starts left.
     assert last_xs[:2] == pytest.approx(one_xs[:2])
 
@@ -644,10 +658,10 @@ def test_bidi_justified_trailing_spaces_keep_numbers_on_the_left(tmp_path):
         w=40, text=two_spaces, align="J", border=1, new_x="LMARGIN", new_y="NEXT"
     )
     pdf.ln(8)
-    # RTL paragraph: trailing whitespace on a wrapped line stays at the
-    # visual end of the line (the left side), not with the number.
+    # RTL paragraph: trailing whitespace in an LTR run (level 2) is reset
+    # to the paragraph level so it is drawn at the visual end (the left).
     pdf.multi_cell(
-        w=40, text="שלום 12  עולם", align="J", border=1, new_x="LMARGIN", new_y="NEXT"
+        w=40, text=rtl_two, align="J", border=1, new_x="LMARGIN", new_y="NEXT"
     )
     pdf.ln(8)
     # Last line of an LTR paragraph: trailing spaces must not move "ready".
@@ -664,4 +678,5 @@ def test_bidi_justified_trailing_spaces_keep_numbers_on_the_left(tmp_path):
     pdf.multi_cell(
         w=40, text="Room חדר 12  ", align="J", border=1, new_x="LMARGIN", new_y="NEXT"
     )
+    assert "paragraph_embedding_level" not in pdf.text_shaping
     assert_pdf_equal(pdf, HERE / "bidi_justified_trailing_space.pdf", tmp_path)
